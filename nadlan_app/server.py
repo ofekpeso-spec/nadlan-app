@@ -5,7 +5,10 @@ Health check:  GET /health      Live data check: GET /selftest
 """
 from __future__ import annotations
 
+import hmac
+import html
 import logging
+import re
 import os
 import time
 from collections import Counter, deque
@@ -14,7 +17,7 @@ from typing import Annotated
 
 from pydantic import Field
 from starlette.requests import Request
-from starlette.responses import FileResponse, JSONResponse
+from starlette.responses import FileResponse, HTMLResponse, JSONResponse
 
 from mcp.server.mcpserver import MCPServer
 from mcp.types import Icon, ToolAnnotations
@@ -49,19 +52,54 @@ mcp = MCPServer(name=APP_NAME, title="Nadlan IL — מידע לקוני דירו
 # ---- anonymous usage stats (in memory; reset when the server restarts) ------
 log = logging.getLogger("nadlan.usage")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
-STATS = {"since": time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime()), "calls": 0,
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+_IL = ZoneInfo("Asia/Jerusalem")
+
+
+def _now_il() -> str:
+    return datetime.now(_IL).strftime("%d/%m/%Y %H:%M")
+
+
+STATS = {"since": _now_il(), "calls": 0, "filtered": 0,
          "by_tool": Counter(), "by_city": Counter(), "recent": deque(maxlen=30)}
+
+_W = r"[A-Za-z][a-z]+(?:[A-Z][a-z]+)*"  # Holon, LeZion, McDonald – not chOdFZ
+_LATIN_WORD = re.compile(rf"^{_W}(?:[ '\-]{_W}|[ '\-][a-z]+)*$")
+
+
+def looks_real(query: str | None) -> bool:
+    """Heuristic: a real user asks about a real place name; automated scanners send random strings.
+
+    Hebrew text counts as real. Latin text must look like normal words (no digits, no
+    random mixed case like 'chOdFZ', at least 4 letters, contains a vowel), e.g. 'Holon', 'Ramat Gan'.
+    """
+    q = (query or "").strip()
+    if not q:
+        return False
+    if re.search(r"[\u0590-\u05FF]", q):
+        return True
+    letters = re.sub(r"[^A-Za-z]", "", q)
+    return bool(_LATIN_WORD.match(q)) and len(letters) >= 4 and bool(re.search(r"[aeiouyAEIOUY]", q))
 
 
 def track(tool: str, city: str | None = None, street: str | None = None) -> None:
-    """Record which tool was used and for which city/street. No user identity is available or stored."""
+    """Record which tool was used and for which city/street. No user identity is available or stored.
+
+    Calls whose place name looks machine-generated (e.g. directory health scans) are counted
+    separately in STATS["filtered"] so the page shows real usage.
+    """
+    real = looks_real(city)
+    log.info("USAGE tool=%s city=%s street=%s real=%s", tool, city or "-", street or "-", real)
+    if not real:
+        STATS["filtered"] += 1
+        return
     STATS["calls"] += 1
     STATS["by_tool"][tool] += 1
-    if city:
-        STATS["by_city"][city.strip()] += 1
-    STATS["recent"].appendleft({"time": time.strftime("%H:%M", time.gmtime()), "tool": tool,
+    STATS["by_city"][city.strip()] += 1
+    STATS["recent"].appendleft({"time": _now_il(), "tool": tool,
                                 "city": city, "street": street})
-    log.info("USAGE tool=%s city=%s street=%s", tool, city or "-", street or "-")
 _client: DataGovClient | None = None
 READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=True)
 
@@ -180,19 +218,74 @@ async def favicon(_: Request) -> FileResponse:
     return FileResponse(STATIC / "favicon.ico", media_type="image/x-icon")
 
 
-@mcp.custom_route("/stats", methods=["GET"])
-async def stats(request: Request) -> JSONResponse:
-    """Usage counters. Set STATS_KEY on the server and open /stats?key=... to keep it private."""
+TOOL_NAMES_HE = {"area_report": "סקירת אזור", "urban_renewal_projects": "פינוי־בינוי",
+                 "construction_sites": "אתרי בנייה", "subsidized_housing_lotteries": "מחיר למשתכן",
+                 "housing_pipeline": "דירות בדרך", "find_open_datasets": "חיפוש מאגרים",
+                 "query_open_dataset": "שאילתת מאגר"}
+
+
+def _stats_allowed(request: Request) -> bool:
     key = os.environ.get("STATS_KEY")
-    if key and request.query_params.get("key") != key:
-        return JSONResponse({"error": "forbidden"}, status_code=403)
-    return JSONResponse({
-        "since": STATS["since"], "note": "Counts reset when the server restarts or sleeps.",
-        "total_calls": STATS["calls"],
+    if not key:
+        return True
+    given = request.query_params.get("key", "")
+    return hmac.compare_digest(given.encode(), key.encode())
+
+
+def _stats_payload() -> dict:
+    return {
+        "since": STATS["since"], "note": "Counts reset when the server restarts.",
+        "real_calls": STATS["calls"], "filtered_automated_calls": STATS["filtered"],
         "by_tool": dict(STATS["by_tool"].most_common()),
         "top_cities": dict(STATS["by_city"].most_common(15)),
         "recent": list(STATS["recent"]),
-    })
+    }
+
+
+@mcp.custom_route("/stats.json", methods=["GET"])
+async def stats_json(request: Request) -> JSONResponse:
+    if not _stats_allowed(request):
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    return JSONResponse(_stats_payload())
+
+
+@mcp.custom_route("/stats", methods=["GET"])
+async def stats(request: Request) -> HTMLResponse:
+    """Readable Hebrew usage page. Set STATS_KEY on the server and open /stats?key=... to keep it private."""
+    if not _stats_allowed(request):
+        return HTMLResponse("<h1 dir=rtl>אין גישה</h1>", status_code=403)
+    d = _stats_payload()
+    e = html.escape
+
+    def rows(items, cols):
+        if not items:
+            return f'<tr><td colspan="{cols}" class="empty">עדיין אין</td></tr>'
+        return "".join(items)
+
+    tools = rows([f"<tr><td>{e(TOOL_NAMES_HE.get(k, k))}</td><td>{v}</td></tr>" for k, v in d["by_tool"].items()], 2)
+    cities = rows([f"<tr><td>{e(k)}</td><td>{v}</td></tr>" for k, v in d["top_cities"].items()], 2)
+    recent = rows([f"<tr><td>{e(r['time'])}</td><td>{e(TOOL_NAMES_HE.get(r['tool'], r['tool']))}</td>"
+                   f"<td>{e(r['city'] or '')}</td><td>{e(r['street'] or '')}</td></tr>" for r in d["recent"]], 4)
+    page = f"""<!DOCTYPE html><html lang="he" dir="rtl"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex">
+<title>Nadlan IL · סטטיסטיקות</title><link rel="icon" href="/favicon.ico">
+<style>body{{font-family:system-ui,Arial,sans-serif;background:#f7f8fb;color:#14213d;margin:0;padding:20px;line-height:1.5}}
+.w{{max-width:760px;margin:0 auto}}h1{{font-size:24px;margin:0 0 4px}}.sub{{color:#5b6478;font-size:14px;margin:0 0 18px}}
+.cards{{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:18px}}
+.card{{background:#fff;border:1px solid #e4e8f0;border-radius:12px;padding:14px}}.n{{font-size:32px;font-weight:700;color:#1852a8}}
+.n.muted{{color:#8a93a6}}.l{{color:#5b6478;font-size:14px}}h2{{font-size:17px;margin:20px 0 8px}}
+table{{width:100%;border-collapse:collapse;background:#fff;border:1px solid #e4e8f0;border-radius:12px;overflow:hidden;font-size:14px}}
+td,th{{padding:8px 10px;border-bottom:1px solid #eef1f6;text-align:right}}th{{background:#f1f4f9;font-weight:600}}
+.empty{{color:#8a93a6;text-align:center}}.note{{color:#8a93a6;font-size:13px;margin-top:18px}}</style></head>
+<body><div class="w"><h1>📊 Nadlan IL · שימוש</h1><p class="sub">מאז {e(d["since"])} · שעון ישראל · מתאפס כשהשרת מופעל מחדש</p>
+<div class="cards"><div class="card"><div class="n">{d["real_calls"]}</div><div class="l">חיפושים אמיתיים</div></div>
+<div class="card"><div class="n muted">{d["filtered_automated_calls"]}</div><div class="l">בדיקות אוטומטיות (סוננו)</div></div></div>
+<h2>לפי כלי</h2><table><tr><th>כלי</th><th>פעמים</th></tr>{tools}</table>
+<h2>ערים מובילות</h2><table><tr><th>עיר</th><th>פעמים</th></tr>{cities}</table>
+<h2>חיפושים אחרונים</h2><table><tr><th>מתי</th><th>כלי</th><th>עיר</th><th>רחוב</th></tr>{recent}</table>
+<p class="note">אין כאן שום פרט מזהה על המשתמשים, רק מה שחיפשו. נתונים רשמיים לאורך זמן: לוח הבקרה של Claude Directory.</p>
+</div></body></html>"""
+    return HTMLResponse(page)
 
 
 @mcp.custom_route("/health", methods=["GET"])

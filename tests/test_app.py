@@ -168,6 +168,9 @@ def test_slim_keeps_key_fields_and_survives_schema_change():
 
 def test_usage_stats_tracked(fake):
     before = server.STATS["calls"]
+    filtered_before = server.STATS["filtered"]
+    _call("construction_sites", {"city": "UnW7c9Z"})
+    assert server.STATS["filtered"] == filtered_before + 1 and server.STATS["calls"] == before
     _call("area_report", {"city": "חולון", "street": "סוקולוב"})
     assert server.STATS["calls"] == before + 1
     assert server.STATS["by_city"]["חולון"] >= 1
@@ -181,3 +184,27 @@ def test_lotteries_sorted_newest_first(fake, monkeypatch):
     monkeypatch.setitem(BY_RID, datagov.DATASETS["mechir_lamishtaken"]["resource_id"], rows)
     r = _call("subsidized_housing_lotteries", {"city": "באר שבע"})
     assert [x["ProjectName"] for x in r["records"]] == ["p1", "p0", "p3", "p2"]
+
+
+@pytest.mark.parametrize("q,real", [
+    ("חולון", True), ("תל אביב יפו", True), ("Holon", True), ("Ramat Gan", True), ("tel aviv", True),
+    ("Kiryat Ono", True), ("Be'er Sheva", True), ("Rishon LeZion", True), ("Tel-Aviv", True), ("chOdFZ", False), ("sq0D", False),
+    ("QXR", False), ("xez", False), ("UnW7c9Z", False), ("y5R0bv1", False), ("747", False),
+    ("", False), (None, False), ("NG", False), ("yTkWG95Ptr", False), ("9Ipji", False),
+])
+def test_looks_real(q, real):
+    assert server.looks_real(q) is real
+
+
+def test_stats_page_html_and_key(monkeypatch):
+    from starlette.testclient import TestClient
+    app = server.mcp.streamable_http_app(stateless_http=True, json_response=True, host="0.0.0.0")
+    c = TestClient(app)
+    r = c.get("/stats")
+    assert r.status_code == 200 and "חיפושים אמיתיים" in r.text
+    assert c.get("/stats.json").json()["real_calls"] >= 0
+    monkeypatch.setenv("STATS_KEY", "s3cret")
+    assert c.get("/stats").status_code == 403
+    assert c.get("/stats?key=wrong").status_code == 403
+    assert c.get("/stats?key=s3cret").status_code == 200
+    assert c.get("/stats.json?key=s3cret").status_code == 200
